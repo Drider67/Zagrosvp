@@ -1,92 +1,78 @@
-"""Global registry of available core *driver classes*.
+"""Driver registry for Zagrosvp.
 
-Three ways a driver enters the registry — none requires touching existing code:
-
-1. **Auto-registration**: every concrete :class:`BaseCoreDriver` subclass is
-   registered at import time via ``__init_subclass__``.
-2. **Built-in discovery**: :func:`discover_builtin` imports every module under
-   ``app.cores.drivers``.
-3. **External plugins**: :func:`load_entry_points` loads pip-installed packages
-   exposing the ``zagros.core_drivers`` entry-point group.
+Auto-discovers all VPN core drivers that implement DriverCapability
+in the app.cores.drivers package. No manual registration needed.
 """
+
 from __future__ import annotations
 
 import importlib
-import logging
 import pkgutil
-from typing import TYPE_CHECKING
+import logging
 
-from app.cores.exceptions import DriverNotFoundError, DriverRegistrationError
+from app.cores.capabilities import DriverCapability
 
-if TYPE_CHECKING:
-    from app.cores.base import BaseCoreDriver
-    from app.cores.types import CoreMetadata
-
-logger = logging.getLogger("zagros.cores.registry")
-
-_drivers: dict[str, type["BaseCoreDriver"]] = {}
+logger = logging.getLogger(__name__)
 
 
-def register_driver(cls: type["BaseCoreDriver"]) -> None:
-    """Register a concrete driver class by its ``metadata.id``."""
-    meta = getattr(cls, "metadata", None)
-    if meta is None:
-        raise DriverRegistrationError(
-            f"{cls.__name__} has no 'metadata' CoreMetadata attribute."
-        )
-    existing = _drivers.get(meta.id)
-    if existing is not None and existing is not cls:
-        raise DriverRegistrationError(
-            f"Driver id '{meta.id}' already taken by {existing.__module__}.{existing.__name__}."
-        )
-    _drivers[meta.id] = cls
-    logger.debug("Registered core driver '%s' (%s)", meta.id, cls.__name__)
+def discover_drivers(package_name: str = "app.cores.drivers") -> dict:
+    """Discover all DriverCapability subclasses in the drivers package.
 
+    Walks through all modules in the package and imports them,
+    collecting any DriverCapability subclasses found.
 
-def get_driver_class(core_id: str) -> type["BaseCoreDriver"]:
-    try:
-        return _drivers[core_id]
-    except KeyError:
-        raise DriverNotFoundError(core_id) from None
-
-
-def available_drivers() -> dict[str, "CoreMetadata"]:
-    """Metadata of every installable core type (for ``GET /api/core-types``)."""
-    return {cid: cls.metadata for cid, cls in _drivers.items()}
-
-
-def unregister_driver(core_id: str) -> None:
-    """Remove a driver class (used by tests and hot-unload scenarios)."""
-    _drivers.pop(core_id, None)
-
-
-def discover_builtin(package: str = "app.cores.drivers") -> int:
-    """Import every built-in driver module; returns how many were imported."""
-    pkg = importlib.import_module(package)
-    count = 0
-    for mod in pkgutil.iter_modules(pkg.__path__, prefix=f"{package}."):
-        importlib.import_module(mod.name)
-        count += 1
-    logger.info("Discovered %d built-in driver module(s).", count)
-    return count
-
-
-def load_entry_points(group: str = "zagros.core_drivers") -> int:
-    """Register drivers exposed by installed distributions.
-
-    Example ``pyproject.toml`` of an external plugin::
-
-        [project.entry-points."zagros.core_drivers"]
-        wireguard = "my_pkg.wireguard:WireGuardDriver"
+    Returns:
+        dict: Mapping of driver name -> driver class
     """
-    from importlib.metadata import entry_points
+    drivers = {}
 
-    count = 0
-    for ep in entry_points(group=group):
-        try:
-            cls = ep.load()
-            register_driver(cls)
-            count += 1
-        except Exception:
-            logger.exception("Failed loading core driver entry point '%s'.", ep.name)
-    return count
+    try:
+        package = importlib.import_module(package_name)
+        package_path = getattr(package, "__path__", [])
+
+        for importer, modname, ispkg in pkgutil.iter_modules(package_path):
+            try:
+                # Import the module
+                full_modname = f"{package_name}.{modname}"
+                module = importlib.import_module(full_modname)
+
+                # Scan for DriverCapability subclasses
+                for attr_name in dir(module):
+                    attr = getattr(module, attr_name)
+                    if (
+                        isinstance(attr, type)
+                        and issubclass(attr, DriverCapability)
+                        and attr is not DriverCapability
+                    ):
+                        driver_name = attr().name()
+                        drivers[driver_name] = attr
+                        logger.info("Discovered driver: %s (%s)", driver_name, modname)
+            except Exception as e:
+                logger.warning("Failed to scan driver module %s: %s", modname, e)
+    except Exception as e:
+        logger.error("Failed to discover drivers from package %s: %s", package_name, e)
+
+    return drivers
+
+
+def get_driver(driver_name: str) -> type | None:
+    """Get a driver class by name.
+
+    Returns the DriverCapability subclass with the given name,
+    or None if not found.
+    """
+    drivers = discover_drivers()
+    return drivers.get(driver_name)
+
+
+# Auto-discover drivers on module import
+# This ensures all drivers in app/cores/drivers/ are automatically available
+_discovered = discover_drivers()
+__all__ = list(_discovered.keys())
+
+# Log discovery summary
+logger.info(
+    "Registry initialized with %d driver(s): %s",
+    len(__all__),
+    ", ".join(sorted(__all__)),
+)

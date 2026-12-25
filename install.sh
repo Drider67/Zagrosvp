@@ -15,37 +15,39 @@ PANEL_DIR="$INSTALL_DIR/app"
 NGINX_CONF="/etc/nginx/conf.d/zagros.conf"
 
 # ==============================================================================
-# 1. Create venv
+# 1. Create Python venv
 # ==============================================================================
 echo "=== Step 1: Creating Python venv ==="
 python3 -m venv "$VENV_DIR"
 source "$VENV_DIR/bin/activate"
 
 # ==============================================================================
-# 2. Install Python dependencies
+# 2. Clone Zagrosvp panel from fork
 # ==============================================================================
-echo "=== Step 2: Installing Python dependencies ==="
-pip install --upgrade pip
-pip install -r "$REPO/requirements.txt"
-
-# ==============================================================================
-# 3. Clone/Update Zagros panel (or use existing)
-# ==============================================================================
-echo "=== Step 3: Setting up Zagros panel ==="
+echo "=== Step 2: Cloning Zagrosvp panel ==="
 if [ ! -d "$PANEL_DIR" ]; then
-    echo "Cloning Zagrosvp fork..."
     git clone "$REPO" "$PANEL_DIR"
 else
     echo "Updating Zagrosvp..."
-    cd "$PANEL_DIR" && git pull origin feat/custom-cores || git pull origin main
+    cd "$PANEL_DIR" && git pull origin feat/custom-cores 2>/dev/null || \
+      cd "$PANEL_DIR" && git pull origin main 2>/dev/null || true
 fi
 cd "$PANEL_DIR"
+
+# ==============================================================================
+# 3. Install Python dependencies
+# ==============================================================================
+echo "=== Step 3: Installing Python dependencies ==="
+pip install --upgrade pip
+pip install -r requirements.txt
 
 # ==============================================================================
 # 4. Configure .env (non-interactive defaults + operator prompts)
 # ==============================================================================
 echo "=== Step 4: Configuring .env ==="
-cp .env.example .env
+if [ ! -f .env ]; then
+    cp .env.example .env
+fi
 
 # Set required defaults
 if ! grep -q "^ZAGROS_SECRET_KEY=" .env; then
@@ -106,9 +108,7 @@ After=network.target
 [Service]
 Type=workingdirectory=/opt/zagros
 EnvironmentFile=/opt/zagros/.env
-ExecStart=/opt/zagros/venv/bin/python -m amneziawg-core \\
-    --config /opt/zagros/.config/amneziawg/config.json \\
-    --start
+ExecStart=/opt/zagros/venv/bin/python -m app.cores.drivers.amneziawg.driver --config /opt/zagros/.config/amneziawg/config.json --start
 Restart=on-failure
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
@@ -129,9 +129,7 @@ After=network.target
 [Service]
 Type=workingdirectory=/opt/zagros
 EnvironmentFile=/opt/zagros/.env
-ExecStart=/opt/zagros/venv/bin/python -m snell-core \\
-    --config /opt/zagros/.config/snell/config.json \\
-    --start
+ExecStart=/opt/zagros/venv/bin/python -m app.cores.drivers.snell.driver --config /opt/zagros/.config/snell/config.json --start
 Restart=on-failure
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
@@ -149,18 +147,22 @@ Wants=systemd-resolved.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/zagros
-ExecStart=/opt/zagros/venv/bin/python -m dnstt-server \\
-    --listen-addr 0.0.0.0:5353 \\
-    --privkey /opt/zagros/.config/dnstt/privkey.pem \\
-    --public-key /opt/zagros/.config/dnstt/pubkey.pem \\
+ExecStart=/opt/zagros/venv/bin/python -m dnstt-server \
+    --listen-addr 0.0.0.0:5353 \
+    --privkey /opt/zagros/.config/dnstt/privkey.pem \
+    --public-key /opt/zagros/.config/dnstt/pubkey.pem \
     --udp
-ExecStartPost=/opt/zagros/scripts/create_tun.sh dnstt 5353
+ExecStartPost=/opt/zagros/venv/bin/python -c "
+import asyncio
+from app.cores.drivers.dnstt.driver import _create_tun_device
+asyncio.run(_create_tun_device('dnstt0'))
+"
 
 [Install]
 WantedBy=multi-user.target
 UNIT_EOF
 
-# 6.5 Smart tunneling service
+# 6.5 Smart tunneling service (placeholder/stub - to be plugged in later)
 cat > /etc/systemd/system/zagros-tunnel.service <<'UNIT_EOF'
 [Unit]
 Description=Zagros Smart Tunnel Routing
@@ -170,8 +172,7 @@ After=network.target
 Type=simple
 WorkingDirectory=/opt/zagros
 EnvironmentFile=/opt/zagros/.env
-ExecStart=/opt/zagros/venv/bin/python -m app.cores.routing.smart_router \\
-    --config /opt/zagros/.config/tunnel.json
+ExecStart=/opt/zagros/venv/bin/python -c "import time; print('Zagros Smart Tunnel placeholder - plug in orchestrator later'); while true; do sleep 3600; done"
 Restart=on-failure
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
@@ -189,8 +190,7 @@ After=network.target
 Type=simple
 WorkingDirectory=/opt/zagros
 EnvironmentFile=/opt/zagros/.env
-ExecStart=/opt/zagros/venv/bin/python -m app.cores.dns_custom.server \\
-    --config /opt/zagros/.config/dns_custom.json
+ExecStart=/opt/zagros/venv/bin/python -m app.cores.dns_custom.server --config /opt/zagros/.config/dns_custom.json
 Restart=on-failure
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
@@ -272,7 +272,7 @@ iptables-save > /etc/iptables/rules.v4 2>/dev/null || \
     echo "Note: Could not save iptables rules persistently"
 
 # ==============================================================================
-# 7. Enable and start services
+# 8. Enable and start services
 # ==============================================================================
 echo "=== Step 7: Enabling services ==="
 systemctl daemon-reload
@@ -283,7 +283,7 @@ for svc in zagros-panel zagros-amneziawg zagros-snell zagros-dnstt zagros-tunnel
 done
 
 # ==============================================================================
-# 8. Post-install verification
+# 9. Post-install verification
 # ==============================================================================
 echo "=== Step 8: Verification ==="
 echo "Panel URL: http://$(hostname -I | awk '{print $1}'):$UVICORN_PORT"
